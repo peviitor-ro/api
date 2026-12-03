@@ -158,6 +158,7 @@ class CuiscanClient
             'docs' => $docs,
         ];
     }
+}
 
 class CompanyRepository
 {
