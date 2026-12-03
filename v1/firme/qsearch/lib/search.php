@@ -104,44 +104,60 @@ class CuiscanClient
         $this->url = $url;
     }
 
-    public function search(string $query): array
+    public function search(array $input): array
     {
-        reserveCuiscanRequest();
+        // company is a string field, so wildcards are case-sensitive: try common casings.
+        $variants = array_values(array_unique([
+            mb_strtolower($input['q']),
+            mb_strtoupper($input['q']),
+            mb_convert_case($input['q'], MB_CASE_TITLE),
+        ]));
+    
+        // Literal substring: user Solr operators cannot become query syntax.
+        $build = function (string $q): string {
+            $literal = preg_replace('/([+\-&|!(){}\[\]^"~*?:\\\\\/\s])/', '\\\\$1', $q);
+            return 'company:*' . $literal . '*';
+        };
+    
+        $params = [
+            'wt'    => 'json',
+            'start' => ($input['page'] - 1) * $input['rows'],
+            'rows'  => $input['rows'],
+        ];
+        $should = [];
+        foreach ($variants as $i => $v) {
+            $params["q$i"] = $build($v);
+            $should[] = "should=\$q$i";
+        }
+        $params['q'] = '{!bool ' . implode(' ', $should) . '}';
+    
         try {
-            $rows = $this->http->request('GET', $this->url . '?' . http_build_query(
-                ['action' => 'search', 'q' => $query], '', '&', PHP_QUERY_RFC3986
-            ), null, '', '', true);
+            $result = $this->request('GET', '/select?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986));
         } catch (HttpFailure $e) {
-            $status = $e->getCode() === 504 ? 504 : ($e->getCode() === 429 ? 503 : 502);
-            throw new SearchFailure($status === 503 ? 'CUIscan rate limit reached; retry later' :
-                ($status === 504 ? 'CUIscan request timed out' : 'CUIscan search unavailable'), $status);
+            throw new SearchFailure('Failed to retrieve companies from Solr', 503);
         }
-        // The documentation says 30, but live searches can return 50 or more.
-        // Validate the shape, not the documented count; the HTTP size bound still applies.
-        if (!array_is_list($rows)) { throw new SearchFailure('CUIscan returned an unsupported search response', 502); }
-        // Validate every company before the first database write.
-        $companies = [];
-        foreach ($rows as $row) {
-            if (!is_array($row) || !(is_int($row['cui'] ?? null) || is_string($row['cui'] ?? null)) ||
-                !is_string($row['name'] ?? null) || trim($row['name']) === '') {
-                throw new SearchFailure('CUIscan returned invalid company data', 502);
-            }
-            $id = ltrim(preg_replace('/^RO\s*/i', '', trim((string)$row['cui'])), '0');
-            if (!preg_match('/^\d{2,10}$/D', $id)) { throw new SearchFailure('CUIscan returned an invalid CUI', 502); }
-            $location = [];
-            foreach (['locality', 'county'] as $field) {
-                if (isset($row[$field]) && !is_string($row[$field])) { throw new SearchFailure('CUIscan returned invalid location data', 502); }
-                if (trim($row[$field] ?? '') !== '') { $location[] = trim($row[$field]); }
-            }
-            $doc = ['id' => $id, 'company' => trim($row['name'])];
-            if ($location) { $doc['location'] = [implode(', ', array_unique($location))]; }
-            // The provider also accepts CUI searches; this endpoint imports name matches only.
-            if (preg_match('/' . preg_quote($query, '/') . '/iu', $doc['company']) !== 1) { continue; }
-            $companies[$id] = $doc;
+    
+        if (!isset($result['response']['docs'], $result['response']['numFound']) ||
+            !is_array($result['response']['docs']) || !is_int($result['response']['numFound'])) {
+            throw new SearchFailure('Invalid company search response from Solr', 503);
         }
-        return ['companies' => array_values($companies), 'received' => count($rows), 'possibly_truncated' => count($rows) >= 30];
+    
+        $docs = array_map(function ($doc) {
+            unset($doc['_version_'], $doc['_root_']);
+            return $doc;
+        }, $result['response']['docs']);
+        $total = $result['response']['numFound'];
+    
+        return [
+            'pagination' => [
+                'page' => $input['page'],
+                'rows' => $input['rows'],
+                'total' => $total,
+                'total_pages' => ceil($total / $input['rows']),
+            ],
+            'docs' => $docs,
+        ];
     }
-}
 
 class CompanyRepository
 {
