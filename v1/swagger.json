@@ -19,9 +19,9 @@
         "tags": [
           "Firme"
         ],
-        "summary": "Search and import companies from CUIscan",
+        "summary": "Search Solr first, then import missing companies from CUIscan and cuifirma",
         "operationId": "searchAndImportCompanies",
-        "description": "Searches the documented CUIscan API and imports missing companies into the existing Solr company core before returning local name matches. This GET writes data. Existing records are preserved by CIF/CUI, including concurrent creates. CUIscan documents 30 results but live searches can return more. All returned valid matches are imported. No pagination is documented; exhaustive imports are not guaranteed. At 30 or more rows, import.possibly_truncated is true and warnings explains the uncertainty. source_limit is the documented warning threshold, not an enforced cap. page and rows paginate the local database response only. No API key is required. Use the isolated sandbox described in firme/qsearch/docs/README.md to test without changing real data.",
+        "description": "Queries the Solr company core first and returns what is already stored, then queries cuiscan.ro and cuifirma.ro for the same term and creates the missing companies. This GET writes data. Imports are create-only: an existing Solr document is never updated, so curated fields (website, status, brand, scraper, etc.) are preserved even when a provider reports a stale or inactive view. A CIF query returns exactly one company by numeric id; a name query returns all matches. CIFs are not normalized: leading zeros and any length are kept, and an RO prefix is ignored because it only marks a VAT payer. External provider failures are reported as warnings and do not discard Solr results. No API key is required. Use the isolated sandbox described in firme/qsearch/docs/README.md to test without changing real data.",
         "security": [],
         "servers": [
           {
