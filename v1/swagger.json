@@ -1053,12 +1053,18 @@
                       "items": {
                         "type": "object",
                         "properties": {
-                          "name": {
-                            "type": "string"
+                          "id": {
+                            "type": "string",
+                            "example": "24415960",
+                            "description": "CIF/CUI of the company"
                           },
-                          "jobs": {
-                            "type": "integer",
-                            "nullable": true
+                          "name": {
+                            "type": "string",
+                            "example": "Firma Test SRL"
+                          },
+                          "shouldScrape": {
+                            "type": "boolean",
+                            "description": "False when the company was marked as not worth scraping; defaults to true when the field is absent"
                           }
                         }
                       }
@@ -1935,8 +1941,8 @@
         "tags": [
           "Companies"
         ],
-        "summary": "Add or update a company in Solr",
-        "description": "Inserts or updates a company document in the 'firme' Solr core. Validates required fields, email, phone, and website formats.",
+        "summary": "Add, update or partially update a company in Solr",
+        "description": "Upserts a company document in the 'company' Solr core. A request containing only `id` and `shouldScrape` updates that single field and leaves the rest of the document untouched; the company must already exist (otherwise 404). Full requests require `id` and `company`.",
         "operationId": "addOrUpdateCompany",
         "requestBody": {
           "required": true,
@@ -1946,80 +1952,69 @@
                 "type": "object",
                 "properties": {
                   "id": {
-                    "type": "integer",
-                    "example": 4546578,
-                    "description": "Unique integer ID of the company"
+                    "type": "string",
+                    "example": "24415960",
+                    "description": "CIF/CUI of the company (2-13 digits)"
                   },
-                  "denumire": {
+                  "company": {
                     "type": "string",
                     "example": "Firma Test SRL",
-                    "description": "Company name"
+                    "description": "Company name; required for a full upsert"
                   },
-                  "cod_inmatriculare": {
+                  "brand": {
                     "type": "string",
-                    "example": "J01/2024/999",
-                    "description": "Registration code"
+                    "example": "Brand A",
+                    "description": "Optional brand"
                   },
-                  "euid": {
+                  "group": {
                     "type": "string",
-                    "example": "EUID-RO-12345",
-                    "description": "European unique identifier"
+                    "example": "Group A",
+                    "description": "Optional group"
                   },
-                  "localitate": {
+                  "status": {
                     "type": "string",
-                    "example": "Cluj-Napoca",
-                    "description": "City"
+                    "enum": ["activ", "suspendat", "inactiv", "radiat"],
+                    "description": "Company status"
                   },
-                  "adresa_completa": {
-                    "type": "string",
-                    "example": "Str. Test 10",
-                    "description": "Full address"
-                  },
-                  "judet": {
-                    "type": "string",
-                    "example": "Bucharest",
-                    "description": "County"
-                  },
-                  "cod_stare": {
-                    "type": "integer",
-                    "example": 1234,
-                    "description": "Status code"
-                  },
-                  "brands": {
-                    "type": "string",
-                    "example": "Brand A, Brand B",
-                    "description": "Optional brands"
-                  },
-                  "scraper": {
-                    "type": "string",
-                    "example": "scraper_name",
-                    "description": "Optional scraper identifier"
+                  "location": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "example": ["Cluj-Napoca"],
+                    "description": "Locations; a single string is also accepted"
                   },
                   "website": {
-                    "type": "string",
-                    "example": "https://www.example.com",
-                    "description": "Website URL"
+                    "type": "array",
+                    "items": { "type": "string", "format": "uri" },
+                    "example": ["https://www.example.com"],
+                    "description": "Website URLs; a single string is also accepted"
                   },
-                  "email": {
-                    "type": "string",
-                    "example": "contact@example.com",
-                    "description": "Company email"
+                  "career": {
+                    "type": "array",
+                    "items": { "type": "string", "format": "uri" },
+                    "example": ["https://www.example.com/careers"],
+                    "description": "Career-page URLs; a single string is also accepted"
                   },
-                  "phone": {
+                  "lastScraped": {
                     "type": "string",
-                    "example": "+40712345678",
-                    "description": "Phone number"
+                    "nullable": true,
+                    "example": "2026-12-05T10:00:00Z"
+                  },
+                  "scraperFile": {
+                    "type": "string",
+                    "nullable": true,
+                    "example": "firma_test_srl"
+                  },
+                  "shouldScrape": {
+                    "type": "boolean",
+                    "description": "When false the company is hidden from the list and must not be scraped. When omitted on a full update, the previously stored value is preserved; a company without a stored value defaults to true."
                   }
                 },
                 "required": [
-                  "id",
-                  "denumire",
-                  "cod_inmatriculare",
-                  "euid",
-                  "localitate",
-                  "adresa_completa",
-                  "judet",
-                  "cod_stare"
+                  "id"
+                ],
+                "anyOf": [
+                  { "required": ["shouldScrape"] },
+                  { "required": ["company"] }
                 ]
               }
             }
@@ -2027,11 +2022,14 @@
         },
         "responses": {
           "200": {
-            "description": "Data successfully inserted into Solr",
+            "description": "Company upserted or shouldScrape updated",
             "content": {
               "application/json": {
                 "example": {
-                  "success": "Data successfully inserted into Solr"
+                  "success": true,
+                  "id": "24415960",
+                  "shouldScrape": false,
+                  "message": "Company '24415960' shouldScrape updated"
                 }
               }
             }
@@ -2041,8 +2039,19 @@
             "content": {
               "application/json": {
                 "example": {
-                  "error": "Fields 'id' and 'cod_stare' must be integers.",
+                  "error": "Field 'shouldScrape' must be a boolean (true/false)",
                   "code": 400
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Partial shouldScrape update for a company that does not exist",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "Company not found",
+                  "code": 404
                 }
               }
             }

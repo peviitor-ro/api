@@ -101,6 +101,8 @@ if ($result === FALSE) {
     if(isset($resultArray['response']['docs'])) {
         $docs = array_map(function ($doc) {
         unset($doc['_version_'], $doc['_root_']);
+        // Absent means the default (scraping allowed).
+        $doc['shouldScrape'] = normalizeShouldScrape($doc['shouldScrape'] ?? true);
         return $doc;
     }, $resultArray['response']['docs']);
 
@@ -108,5 +110,17 @@ if ($result === FALSE) {
     } else {
         echo json_encode([]);
     }
+}
+
+function normalizeShouldScrape($value): bool {
+    if (is_array($value)) {
+        return empty($value) ? true : normalizeShouldScrape(reset($value));
+    }
+    if (is_bool($value)) return $value;
+    if (is_int($value) || is_float($value)) return $value != 0;
+    if (is_string($value)) {
+        return !in_array(strtolower(trim($value)), ['', '0', 'false', 'no', 'off'], true);
+    }
+    return true;
 }
 ?>

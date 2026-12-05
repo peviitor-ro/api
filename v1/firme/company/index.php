@@ -34,7 +34,7 @@ try {
     }
 
     $core = 'company';
-    $fl = 'id,company,brand,group,status,location,website,career,lastScraped,scraperFile';
+    $fl = 'id,company,brand,group,status,location,website,career,lastScraped,scraperFile,shouldScrape';
 
     if ($cif) {
         $cif = preg_replace('/[^0-9]/', '', $cif);
@@ -61,6 +61,11 @@ try {
 
     $docs = $response['response']['docs'] ?? [];
     $total = $response['response']['numFound'] ?? 0;
+    $docs = array_map(function ($doc) {
+        // Absent means the default (scraping allowed).
+        $doc['shouldScrape'] = normalizeShouldScrape($doc['shouldScrape'] ?? true);
+        return $doc;
+    }, $docs);
 
     echo json_encode([
         "success" => true,
@@ -84,4 +89,16 @@ function SolrEscape(string $query): string {
         $query = str_replace($char, '\\' . $char, $query);
     }
     return $query;
+}
+
+function normalizeShouldScrape($value): bool {
+    if (is_array($value)) {
+        return empty($value) ? true : normalizeShouldScrape(reset($value));
+    }
+    if (is_bool($value)) return $value;
+    if (is_int($value) || is_float($value)) return $value != 0;
+    if (is_string($value)) {
+        return !in_array(strtolower(trim($value)), ['', '0', 'false', 'no', 'off'], true);
+    }
+    return true;
 }

@@ -33,7 +33,7 @@ try {
         "q" => "*:*",
         "rows" => $rows,
         "start" => $start,
-        "fl" => "id,company",
+        "fl" => "id,company,shouldScrape",
         "indent" => "true"
     ]);
 
@@ -49,7 +49,9 @@ try {
     foreach ($docs as $doc) {
         $companies[] = [
             'name' => $doc['company'] ?? null,
-            'id' => $doc['id'] ?? null
+            'id' => $doc['id'] ?? null,
+            // Absent means the default (scraping allowed).
+            'shouldScrape' => normalizeShouldScrape($doc['shouldScrape'] ?? true)
             ];
     }
 
@@ -65,4 +67,16 @@ try {
         'error' => 'Company core unavailable',
         'details' => $e->getMessage()
     ]);
+}
+
+function normalizeShouldScrape($value): bool {
+    if (is_array($value)) {
+        return empty($value) ? true : normalizeShouldScrape(reset($value));
+    }
+    if (is_bool($value)) return $value;
+    if (is_int($value) || is_float($value)) return $value != 0;
+    if (is_string($value)) {
+        return !in_array(strtolower(trim($value)), ['', '0', 'false', 'no', 'off'], true);
+    }
+    return true;
 }
