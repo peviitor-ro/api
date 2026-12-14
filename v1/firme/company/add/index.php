@@ -92,6 +92,7 @@ try {
     $lastScraped = isset($data->lastScraped) ? trim((string)$data->lastScraped) : null;
     $scraperFile = isset($data->scraperFile) ? trim((string)$data->scraperFile) : null;
     $blocked = isset($data->blocked) ? trim((string)$data->blocked) : null;
+    $noscraper = isset($data->noscraper) ? trim((string)$data->noscraper) : null;
 
     if ($id === '' || $company === '') {
         http_response_code(400);
@@ -129,6 +130,15 @@ try {
         exit;
     }
 
+    if ($noscraper !== null && !in_array($noscraper, $ALLOWED_YES_NO, true)) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "Field 'noscraper' must be one of: " . implode(', ', $ALLOWED_YES_NO),
+            "code" => 400
+        ]);
+        exit;
+    }
+
     $locationArr = normalizeToArray($location);
     $websiteArr = normalizeToArray($website);
     $careerArr = normalizeToArray($career);
@@ -161,6 +171,7 @@ try {
     if ($lastScraped !== null && $lastScraped !== '') $item->lastScraped = $lastScraped;
     if ($scraperFile !== null && $scraperFile !== '') $item->scraperFile = $scraperFile;
     if ($blocked !== null) $item->blocked = $blocked;
+    if ($noscraper !== null) $item->noscraper = $noscraper;
 
     $core = 'company';
     $url = "$PROTOCOL://$SOLR_SERVER/solr/$core/update?commitWithin=1000&overwrite=true&wt=json";
