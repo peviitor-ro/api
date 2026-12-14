@@ -34,7 +34,7 @@ try {
     }
 
     $core = 'company';
-    $fl = 'id,company,brand,group,status,location,website,career,lastScraped,scraperFile';
+    $fl = 'id,company,brand,group,status,location,website,career,lastScraped,scraperFile,blocked,noscraper';
 
     if ($cif) {
         $cif = preg_replace('/[^0-9]/', '', $cif);
