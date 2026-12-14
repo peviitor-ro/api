@@ -65,6 +65,8 @@ function isValidUrl(string $url): bool {
 
 $ALLOWED_STATUSES = ['activ', 'suspendat', 'inactiv', 'radiat'];
 
+$ALLOWED_YES_NO = ['yes', 'no'];
+
 try {
     if (!$SOLR_SERVER) {
         throw new Exception("SOLR_SERVER not set");
@@ -89,6 +91,7 @@ try {
     $career = $data->career ?? null;
     $lastScraped = isset($data->lastScraped) ? trim((string)$data->lastScraped) : null;
     $scraperFile = isset($data->scraperFile) ? trim((string)$data->scraperFile) : null;
+    $blocked = isset($data->blocked) ? trim((string)$data->blocked) : null;
 
     if ($id === '' || $company === '') {
         http_response_code(400);
@@ -112,6 +115,15 @@ try {
         http_response_code(400);
         echo json_encode([
             "error" => "Field 'status' must be one of: " . implode(', ', $ALLOWED_STATUSES),
+            "code" => 400
+        ]);
+        exit;
+    }
+
+    if ($blocked !== null && !in_array($blocked, $ALLOWED_YES_NO, true)) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "Field 'blocked' must be one of: " . implode(', ', $ALLOWED_YES_NO),
             "code" => 400
         ]);
         exit;
@@ -148,6 +160,7 @@ try {
     if (!empty($careerArr)) $item->career = $careerArr;
     if ($lastScraped !== null && $lastScraped !== '') $item->lastScraped = $lastScraped;
     if ($scraperFile !== null && $scraperFile !== '') $item->scraperFile = $scraperFile;
+    if ($blocked !== null) $item->blocked = $blocked;
 
     $core = 'company';
     $url = "$PROTOCOL://$SOLR_SERVER/solr/$core/update?commitWithin=1000&overwrite=true&wt=json";
