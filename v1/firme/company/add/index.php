@@ -23,6 +23,31 @@ if ($_SERVER['REQUEST_METHOD'] !== 'PUT') {
     exit;
 }
 
+function getJson(string $url, ?string $user = null, ?string $pass = null): array {
+    $headers = [];
+    if ($user && $pass) {
+        $headers[] = "Authorization: Basic " . base64_encode("$user:$pass");
+    }
+    $headers[] = "Accept: application/json";
+    $context = stream_context_create([
+        'http' => [
+            'method'  => 'GET',
+            'header'  => implode("\r\n", $headers),
+            'timeout' => 10
+        ]
+    ]);
+    $data = @file_get_contents($url, false, $context);
+    if ($data === false) {
+        $err = error_get_last()['message'] ?? 'Unknown error';
+        throw new Exception("FETCH FAILED: $url | $err");
+    }
+    $json = json_decode($data, true);
+    if (!is_array($json)) {
+        throw new Exception("Invalid JSON response");
+    }
+    return $json;
+}
+
 function postJson(string $url, string $payload, ?string $user = null, ?string $pass = null): array {
     $headers = [];
     if ($user && $pass) {
@@ -158,23 +183,49 @@ try {
         }
     }
 
+    $core = 'company';
+    $base = "$PROTOCOL://$SOLR_SERVER/solr/$core";
+
+    // Preserve existing fields on partial updates (avoid full-doc overwrite).
+    $exists = false;
+    try {
+        $existing = getJson($base . "/get?wt=json&id=" . rawurlencode($id), $SOLR_USER, $SOLR_PASS);
+        $exists = isset($existing['doc']) && is_array($existing['doc']);
+    } catch (Exception $e) {
+        // If existence check fails, fall back to previous upsert behavior.
+        $exists = false;
+    }
+
     $item = new stdClass();
     $item->id = $id;
-    $item->company = $company;
 
-    if ($brand !== null && $brand !== '') $item->brand = $brand;
-    if ($group !== null && $group !== '') $item->group = $group;
-    if ($status !== null) $item->status = $status;
-    if (!empty($locationArr)) $item->location = $locationArr;
-    if (!empty($websiteArr)) $item->website = $websiteArr;
-    if (!empty($careerArr)) $item->career = $careerArr;
-    if ($lastScraped !== null && $lastScraped !== '') $item->lastScraped = $lastScraped;
-    if ($scraperFile !== null && $scraperFile !== '') $item->scraperFile = $scraperFile;
-    if ($blocked !== null) $item->blocked = $blocked;
-    if ($noscraper !== null) $item->noscraper = $noscraper;
-
-    $core = 'company';
-    $url = "$PROTOCOL://$SOLR_SERVER/solr/$core/update?commitWithin=1000&overwrite=true&wt=json";
+    if ($exists) {
+        $item->company = ['set' => $company];
+        if ($brand !== null && $brand !== '') $item->brand = ['set' => $brand];
+        if ($group !== null && $group !== '') $item->group = ['set' => $group];
+        if ($status !== null) $item->status = ['set' => $status];
+        if (!empty($locationArr)) $item->location = ['set' => $locationArr];
+        if (!empty($websiteArr)) $item->website = ['set' => $websiteArr];
+        if (!empty($careerArr)) $item->career = ['set' => $careerArr];
+        if ($lastScraped !== null && $lastScraped !== '') $item->lastScraped = ['set' => $lastScraped];
+        if ($scraperFile !== null && $scraperFile !== '') $item->scraperFile = ['set' => $scraperFile];
+        if ($blocked !== null) $item->blocked = ['set' => $blocked];
+        if ($noscraper !== null) $item->noscraper = ['set' => $noscraper];
+        $url = $base . "/update?commitWithin=1000&wt=json";
+    } else {
+        $item->company = $company;
+        if ($brand !== null && $brand !== '') $item->brand = $brand;
+        if ($group !== null && $group !== '') $item->group = $group;
+        if ($status !== null) $item->status = $status;
+        if (!empty($locationArr)) $item->location = $locationArr;
+        if (!empty($websiteArr)) $item->website = $websiteArr;
+        if (!empty($careerArr)) $item->career = $careerArr;
+        if ($lastScraped !== null && $lastScraped !== '') $item->lastScraped = $lastScraped;
+        if ($scraperFile !== null && $scraperFile !== '') $item->scraperFile = $scraperFile;
+        if ($blocked !== null) $item->blocked = $blocked;
+        if ($noscraper !== null) $item->noscraper = $noscraper;
+        $url = $base . "/update?commitWithin=1000&overwrite=true&wt=json";
+    }
     $payload = json_encode([$item]);
 
     error_log("COMPANY ADD: CIF=$id company=" . preg_replace('/[\r\n]/', '', $company));
