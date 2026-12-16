@@ -23,8 +23,9 @@ try {
     $repository = new \Peviitor\CompanySearch\CompanyRepository(
         $http, "$protocol://$server/solr/company", getenv('SOLR_USER') ?: '', getenv('SOLR_PASS') ?: ''
     );
-    $client = new \Peviitor\CompanySearch\CuiscanClient($http, getenv('CUISCAN_API_URL') ?: 'https://cuiscan.ro/api.php');
-    echo json_encode(\Peviitor\CompanySearch\searchAndImport($input, $client, $repository), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    $cuiscan = new \Peviitor\CompanySearch\CuiscanClient($http, getenv('CUISCAN_API_URL') ?: 'https://cuiscan.ro/api.php');
+    $cuifirma = new \Peviitor\CompanySearch\CuifirmaClient($http, getenv('CUIFIRMA_API_URL') ?: 'https://cuifirma.ro/api/search');
+    echo json_encode(\Peviitor\CompanySearch\searchAndImport($input, $cuiscan, $cuifirma, $repository), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
 } catch (\Peviitor\CompanySearch\SearchFailure $e) {
     http_response_code($e->getCode());
     echo json_encode(['error' => $e->getMessage(), 'import' => $e->import]);

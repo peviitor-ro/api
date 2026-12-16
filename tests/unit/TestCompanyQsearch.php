@@ -5,8 +5,11 @@ registerTestFile(__FILE__);
 
 use Peviitor\CompanySearch\JsonHttp;
 use Peviitor\CompanySearch\CompanyRepository;
-use Peviitor\CompanySearch\HttpFailure;
 use function Peviitor\CompanySearch\validateInput;
+use function Peviitor\CompanySearch\cifDigits;
+use function Peviitor\CompanySearch\isCifQuery;
+use function Peviitor\CompanySearch\nameVariants;
+use function Peviitor\CompanySearch\sortByNameMatch;
 
 class QsearchRecordingHttp extends JsonHttp {
     public array $calls = [];
@@ -28,23 +31,71 @@ test('validates Unicode length, trims whitespace and does not double-decode inpu
     assertEqual(100, validateInput(['q' => 'zira', 'rows' => '999'])['rows']);
 });
 
+test('extracts a CUI/CIF exactly as written, without normalizing it', function () {
+    // RO only marks a VAT payer: ignored, not part of the identifier.
+    assertEqual('41522265', cifDigits('RO 41522265'));
+    assertEqual('41522265', cifDigits('RO41522265'));
+    assertEqual('41522265', cifDigits(' 41522265 '));
+    // CIF length is unrestricted and leading zeros are significant.
+    assertEqual('000123', cifDigits('000123'));
+    assertEqual('123456789012345', cifDigits('123456789012345'));
+    assertEqual(null, cifDigits('MARA LINES'));
+    assertEqual(null, cifDigits('RO'));
+    assertTrue(isCifQuery('41522265'));
+    assertTrue(!isCifQuery('MARA LINES'));
+});
+
+test('uppercase name variants cover plain, cedilla and folded diacritics', function () {
+    assertEqual(['ZIRA'], nameVariants('zira'));
+    assertEqual(['RĂDULESCU', 'RADULESCU'], nameVariants('rădulescu'));
+    assertEqual(['COFICAB PLOIEȘTI SRL', 'COFICAB PLOIEŞTI SRL', 'COFICAB PLOIESTI SRL'], nameVariants('coficab ploiești srl'));
+});
+
 test('Solr metacharacters remain a literal company substring', function () {
     $http = new QsearchRecordingHttp();
     $http->answers = [['response' => ['numFound' => 0, 'docs' => []]]];
     $repo = new CompanyRepository($http, 'http://example.test/solr/company');
-    $repo->search(validateInput(['q' => 'a"*:*', 'page' => '2', 'rows' => '3']));
+    $repo->searchByName('A"*:*', 5);
     parse_str(parse_url($http->calls[0]['url'], PHP_URL_QUERY), $params);
-    assertEqual('company:*a\\"\\*\\:\\**', $params['q']);
-    assertEqual('3', $params['start']);
+    assertEqual('company:*A\\"\\*\\:\\**', $params['q']);
+    assertEqual('5', $params['rows']);
+    assertEqual('0', $params['start']);
 });
 
-test('multiword company names use an ordered wildcard phrase', function () {
+test('multiword company names use one escaped literal wildcard, not complexphrase', function () {
     $http = new QsearchRecordingHttp();
     $http->answers = [['response' => ['numFound' => 0, 'docs' => []]]];
     $repo = new CompanyRepository($http, 'http://example.test/solr/company');
-    $repo->search(validateInput(['q' => 'pepper events']));
+    $repo->searchByName('MARA LINES', 20);
     parse_str(parse_url($http->calls[0]['url'], PHP_URL_QUERY), $params);
-    assertEqual('{!complexphrase inOrder=true}company:"*pepper events*"', $params['q']);
+    assertEqual('company:*MARA\\ LINES*', $params['q']);
+});
+
+test('findById returns a Solr document without internal fields', function () {
+    $http = new QsearchRecordingHttp();
+    $http->answers = [['doc' => ['id' => '41522265', 'company' => 'MARA LINES TRANSPORT S.R.L.', '_version_' => 7]]];
+    $repo = new CompanyRepository($http, 'http://example.test/solr/company');
+    $doc = $repo->findById('41522265');
+    assertEqual('41522265', $doc['id']);
+    assertTrue(!isset($doc['_version_']));
+    assertTrue(str_contains($http->calls[0]['url'], '/get?wt=json&id=41522265'));
+});
+
+test('findById returns null when the company is absent', function () {
+    $http = new QsearchRecordingHttp();
+    $http->answers = [['doc' => null]];
+    $repo = new CompanyRepository($http, 'http://example.test/solr/company');
+    assertEqual(null, $repo->findById('41522265'));
+});
+
+test('sortByNameMatch puts exact matches first, then prefixes', function () {
+    $docs = [
+        ['id' => '1', 'company' => 'ZZZ X'],
+        ['id' => '2', 'company' => 'ZIRA COM SRL'],
+        ['id' => '3', 'company' => 'ZIRA'],
+    ];
+    $sorted = sortByNameMatch($docs, 'zira');
+    assertEqual(['3', '2', '1'], array_column($sorted, 'id'));
 });
 
 test('company writes require absence and commit before search', function () {

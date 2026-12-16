@@ -5,7 +5,10 @@ $file = getenv('QSEARCH_MOCK_STORE');
 $store = is_file($file) ? json_decode(file_get_contents($file), true) : [];
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 if ($path === '/reset') {
-    $store = ['88000002' => ['id' => '88000002', 'company' => 'ZIRA CUSTOM NAME', 'brand' => 'KEEP ME', 'website' => ['https://example.test']]];
+    $store = ['88000002' => [
+        'id' => '88000002', 'company' => 'ZIRA CUSTOM NAME', 'brand' => 'KEEP ME',
+        'status' => 'activ', 'website' => ['https://example.test'],
+    ]];
     file_put_contents($file, json_encode($store));
     echo '{}'; return;
 }
@@ -34,18 +37,11 @@ if ($path === '/solr/company/update' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 if ($path === '/solr/company/select') {
     $query = $_GET['q'] ?? '';
-    // Verify the literal field query and mock the matching substring.
-    if (preg_match('/^\{!complexphrase inOrder=true\}company:"\*(.*)\*"$/', $query, $phrase)) {
-        $term = stripslashes(stripslashes($phrase[1]));
-    } elseif (str_starts_with($query, 'company:*') && str_ends_with($query, '*')) {
-        $term = substr($query, 9, -1);
-        // A wildcard term containing a space cannot match separate indexed tokens.
-        if (str_contains($term, '\\ ')) {
-            echo '{"response":{"numFound":0,"docs":[]}}'; return;
-        }
-    } else {
+    // Verify the literal escaped field query and mock the matching substring.
+    if (!str_starts_with($query, 'company:*') || !str_ends_with($query, '*')) {
         http_response_code(400); echo '{}'; return;
     }
+    $term = stripslashes(substr($query, 9, -1));
     $docs = array_values(array_filter($store, fn($doc) => stripos($doc['company'], $term) !== false));
     echo json_encode(['response' => ['numFound' => count($docs), 'docs' => array_slice($docs, (int)($_GET['start'] ?? 0), (int)($_GET['rows'] ?? 10))]]);
     return;

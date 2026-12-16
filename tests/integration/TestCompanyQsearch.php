@@ -25,16 +25,24 @@ function qsearchStart(array $command, string $log, string $cwd, ?array $env = nu
     if (!is_resource($proc)) { throw new RuntimeException('Could not start local test server'); }
     fclose($pipes[0]); return $proc;
 }
+function qsearchDoc(array $body, string $id): ?array {
+    foreach ($body['docs'] ?? [] as $doc) { if (($doc['id'] ?? null) === $id) { return $doc; } }
+    return null;
+}
 try {
-    $apiPort = qsearchPort(); $mockPort = qsearchPort(); $solrPort = qsearchPort();
-    file_put_contents($temp . '/api.env', "SOLR_SERVER=127.0.0.1:$solrPort\nPROTOCOL=http\nCUISCAN_API_URL=http://127.0.0.1:$mockPort/api.php\n");
+    $apiPort = qsearchPort(); $cuiscanPort = qsearchPort(); $cuifirmaPort = qsearchPort(); $solrPort = qsearchPort();
+    file_put_contents($temp . '/api.env',
+        "SOLR_SERVER=127.0.0.1:$solrPort\nPROTOCOL=http\n" .
+        "CUISCAN_API_URL=http://127.0.0.1:$cuiscanPort/api.php\n" .
+        "CUIFIRMA_API_URL=http://127.0.0.1:$cuifirmaPort/api/search\n");
     $env = getenv();
     $env['QSEARCH_MOCK_STORE'] = $temp . '/store.json';
-    $env['QSEARCH_MOCK_LOG'] = $temp . '/cuiscan-requests.ndjson';
-    $processes[] = qsearchStart([PHP_BINARY, '-S', "127.0.0.1:$mockPort", $root . '/tests/qsearch/cuiscan-router.php'], $temp . '/cuiscan.log', $root, $env);
+    $env['QSEARCH_MOCK_LOG'] = $temp . '/provider-requests.ndjson';
+    $processes[] = qsearchStart([PHP_BINARY, '-S', "127.0.0.1:$cuiscanPort", $root . '/tests/qsearch/cuiscan-router.php'], $temp . '/cuiscan.log', $root, $env);
+    $processes[] = qsearchStart([PHP_BINARY, '-S', "127.0.0.1:$cuifirmaPort", $root . '/tests/qsearch/cuifirma-router.php'], $temp . '/cuifirma.log', $root, $env);
     $processes[] = qsearchStart([PHP_BINARY, '-S', "127.0.0.1:$solrPort", $root . '/tests/qsearch/solr-router.php'], $temp . '/solr.log', $root, $env);
     $processes[] = qsearchStart([PHP_BINARY, '-S', "127.0.0.1:$apiPort", '-t', $temp], $temp . '/api.log', $root);
-    foreach ([$mockPort, $solrPort, $apiPort] as $port) {
+    foreach ([$cuiscanPort, $cuifirmaPort, $solrPort, $apiPort] as $port) {
         $ready = false;
         for ($i = 0; $i < 100; $i++) {
             $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.1);
@@ -49,7 +57,7 @@ try {
         $reset();
         echo "Postman baseUrl: http://127.0.0.1:$apiPort\n";
         echo "Swagger specification: http://127.0.0.1:$apiPort/v1/swagger.json\n";
-        echo "Sandbox only: temporary API and database; CUIscan responses are mocked.\n";
+        echo "Sandbox only: temporary API and database; provider responses are mocked.\n";
         echo "Press Enter to stop the sandbox.\n";
         fgets(STDIN);
         return;
@@ -60,79 +68,137 @@ try {
         }
         assertEqual(405, qsearchCall($base . '?q=zira', 'POST')[0]);
     });
-    test('imports multiple results, deduplicates CUI and preserves existing metadata', function () use ($base, $reset) {
+    test('searches Solr first, imports from both providers and returns the full list', function () use ($base, $reset, $solrPort) {
         $reset(); [$status, $body] = qsearchCall($base . '?q=zira');
-        assertEqual(200, $status); assertEqual(2, count($body['docs']));
-        assertEqual(3, $body['import']['received']); assertEqual(1, $body['import']['imported']);
+        assertEqual(200, $status, json_encode($body));
+        assertEqual(3, count($body['docs']));
+        assertEqual(3, $body['pagination']['total']);
+        assertEqual(3, $body['pagination']['rows']);
+        assertEqual(2, $body['import']['imported']);
         assertEqual(1, $body['import']['existing']);
-        assertEqual(['Cluj-Napoca, Cluj'], $body['docs'][1]['location'] ?? $body['docs'][0]['location']);
-        $existing = array_values(array_filter($body['docs'], fn($d) => $d['id'] === '88000002'))[0];
-        assertEqual('KEEP ME', $existing['brand']); assertTrue(!isset($existing['_version_']));
-        [$status, $body] = qsearchCall($base . '?q=zira&page=2&rows=1');
-        assertEqual(200, $status); assertEqual(0, $body['import']['imported']);
-        assertEqual(2, $body['import']['existing']); assertEqual(2, $body['pagination']['total']);
+        assertEqual(2, $body['import']['sources']['cuiscan.ro']['matched']);
+        assertEqual(1, $body['import']['sources']['cuiscan.ro']['imported']);
+        assertEqual(1, $body['import']['sources']['cuiscan.ro']['existing']);
+        assertEqual(2, $body['import']['sources']['cuifirma.ro']['matched']);
+        assertEqual(1, $body['import']['sources']['cuifirma.ro']['imported']);
+        // An existing, curated company must win over the provider's stale/inactive view.
+        $existing = qsearchDoc($body, '88000002');
+        assertEqual('KEEP ME', $existing['brand']);
+        assertEqual('ZIRA CUSTOM NAME', $existing['company']);
+        assertEqual('activ', $existing['status']);
+        assertEqual(['https://example.test'], $existing['website']);
+        assertTrue(!isset($existing['_version_']));
+        // ...and a provider import must not have touched the stored document.
+        $stored = qsearchCall("http://127.0.0.1:$solrPort/solr/company/get?id=88000002")[1]['doc'];
+        assertEqual('ZIRA CUSTOM NAME', $stored['company']);
+        assertEqual('activ', $stored['status']);
+        assertEqual(['https://example.test'], $stored['website']);
+        assertEqual('KEEP ME', $stored['brand']);
+        assertEqual('ZIRA NEW FROM CUIFIRMA', qsearchDoc($body, '88000006')['company']);
+        [$status, $body] = qsearchCall($base . '?q=ZIRA');
+        assertEqual(200, $status);
+        assertEqual(0, $body['import']['imported']);
+        assertEqual(3, $body['import']['existing']);
+        assertEqual(3, count($body['docs']));
+    });
+    test('lowercase and uppercase queries return the same companies', function () use ($base, $reset) {
+        $reset();
+        [, $lower] = qsearchCall($base . '?q=zira');
+        $reset();
+        [, $upper] = qsearchCall($base . '?q=ZIRA');
+        assertEqual(array_column($upper['docs'], 'id'), array_column($lower['docs'], 'id'));
+    });
+    test('CIF lookup returns exactly one company and imports it when missing', function () use ($base, $reset) {
+        $reset(); [$status, $body] = qsearchCall($base . '?q=41522265');
+        assertEqual(200, $status, json_encode($body));
+        assertEqual('cif', $body['query']['type']);
         assertEqual(1, count($body['docs']));
+        assertEqual('41522265', $body['docs'][0]['id']);
+        assertEqual(1, $body['import']['imported']);
+        [$status, $body] = qsearchCall($base . '?q=RO%2041522265');
+        assertEqual(200, $status);
+        assertEqual(1, count($body['docs']));
+        assertEqual(0, $body['import']['imported']);
+        assertEqual(1, $body['import']['existing']);
+    });
+    test('multiword name is found in Solr after the first import', function () use ($base, $reset) {
+        $reset(); [$status, $body] = qsearchCall($base . '?q=mara%20lines');
+        assertEqual(200, $status, json_encode($body));
+        assertEqual(1, count($body['docs']));
+        assertEqual('41522265', $body['docs'][0]['id']);
+        assertEqual(1, $body['import']['imported']);
+        [$status, $body] = qsearchCall($base . '?q=MARA%20LINES');
+        assertEqual(200, $status, json_encode($body));
+        assertEqual(1, count($body['docs']));
+        assertEqual('41522265', $body['docs'][0]['id']);
+        assertEqual(0, $body['import']['imported']);
+        assertEqual(1, $body['import']['existing']);
     });
     test('no matches return an empty successful response', function () use ($base, $reset) {
         $reset(); [$status, $body] = qsearchCall($base . '?q=empty');
         assertEqual(200, $status); assertEqual([], $body['docs']); assertEqual(0, $body['import']['imported']);
     });
-    test('concurrent create conflict preserves the winning company', function () use ($base, $reset, $solrPort) {
-        $reset(); [$status, $body] = qsearchCall($base . '?q=race');
-        assertEqual(200, $status); assertEqual(1, $body['import']['existing']);
-        $doc = qsearchCall("http://127.0.0.1:$solrPort/solr/company/get?id=88000003")[1]['doc'];
-        assertEqual('PRESERVED', $doc['brand']);
-    });
-    test('upstream errors, invalid payloads and rate limits make no writes', function () use ($base, $reset, $temp) {
-        foreach (['failure' => 502, 'ratelimit' => 503, 'invalid' => 502, 'objectempty' => 502, 'malformed' => 502, 'badrow' => 502] as $q => $expected) {
-            $reset(); $before = file_get_contents($temp . '/store.json');
-            assertEqual($expected, qsearchCall($base . '?q=' . $q)[0]);
-            assertEqual($before, file_get_contents($temp . '/store.json'));
-        }
-    });
-    test('CUI-only or unrelated provider matches are not imported', function () use ($base, $reset) {
+    test('unrelated provider matches are not imported', function () use ($base, $reset) {
         $reset(); [$status, $body] = qsearchCall($base . '?q=nomatch');
         assertEqual(200, $status); assertEqual(0, $body['import']['matched']);
         assertEqual(0, $body['import']['imported']); assertEqual([], $body['docs']);
     });
-    test('timeout is bounded and returns 504 without writes', function () use ($base, $reset, $temp) {
+    test('concurrent create conflict preserves the stored company', function () use ($base, $reset, $solrPort) {
+        $reset(); [$status, $body] = qsearchCall($base . '?q=race');
+        assertEqual(200, $status);
+        assertEqual(0, $body['import']['imported']);
+        assertEqual(1, $body['import']['existing']);
+        $doc = qsearchCall("http://127.0.0.1:$solrPort/solr/company/get?id=88000003")[1]['doc'];
+        assertEqual('PRESERVED', $doc['brand']);
+        assertEqual('RACE WINNER', qsearchDoc($body, '88000003')['company']);
+    });
+    test('provider errors are reported without discarding Solr results or writing', function () use ($base, $reset, $temp) {
+        foreach (['failure', 'ratelimit', 'invalid', 'objectempty', 'malformed', 'badrow'] as $q) {
+            $reset(); $before = file_get_contents($temp . '/store.json');
+            [$status, $body] = qsearchCall($base . '?q=' . $q);
+            assertEqual(200, $status, $q . ': ' . json_encode($body));
+            assertTrue(isset($body['warnings']), $q . ' should warn');
+            assertEqual('error', $body['import']['sources']['cuiscan.ro']['status'] ?? null, $q);
+            assertEqual($before, file_get_contents($temp . '/store.json'));
+        }
+    });
+    test('provider timeout is bounded and keeps the response', function () use ($base, $reset, $temp) {
         $reset(); $before = file_get_contents($temp . '/store.json'); $start = microtime(true);
-        assertEqual(504, qsearchCall($base . '?q=timeout')[0]);
+        [$status, $body] = qsearchCall($base . '?q=timeout');
+        assertEqual(200, $status); assertTrue(isset($body['warnings']));
         assertTrue(microtime(true) - $start < 12); assertEqual($before, file_get_contents($temp . '/store.json'));
     });
-    test('source cap is explicit, database pagination does not limit import', function () use ($base, $reset) {
+    test('source cap is explicit and every match is returned', function () use ($base, $reset) {
         $reset(); [$status, $body] = qsearchCall($base . '?q=limit&rows=2');
-        assertEqual(200, $status); assertEqual(30, $body['import']['imported']);
-        assertEqual(2, count($body['docs'])); assertTrue($body['import']['possibly_truncated']);
-        assertTrue(!$body['import']['source_pagination_supported']); assertTrue(isset($body['warnings']));
+        assertEqual(200, $status, json_encode($body));
+        assertEqual(30, $body['import']['imported']);
+        assertEqual(30, count($body['docs']));
+        assertEqual(30, $body['pagination']['total']);
+        assertTrue($body['import']['sources']['cuiscan.ro']['possibly_truncated']);
+        assertTrue(isset($body['warnings']));
     });
-    test('multiword name returns the stored company on initial and repeated searches', function () use ($base, $reset) {
-        $reset(); [$status, $body] = qsearchCall($base . '?q=pepper%20events');
-        assertEqual(200, $status); assertEqual(1, $body['import']['imported']);
-        assertEqual(1, $body['pagination']['total']); assertEqual('88300001', $body['docs'][0]['id']);
-        [$status, $body] = qsearchCall($base . '?q=pepper%20events');
-        assertEqual(200, $status); assertEqual(1, $body['import']['existing']);
-        assertEqual(1, $body['pagination']['total']); assertEqual('88300001', $body['docs'][0]['id']);
+    test('software response above documented limit imports all 50 and retries safely', function () use ($base, $reset) {
+        $reset(); [$status, $body] = qsearchCall($base . '?q=software&rows=10');
+        assertEqual(200, $status, json_encode($body));
+        assertEqual(50, $body['import']['sources']['cuiscan.ro']['received']);
+        assertEqual(50, $body['import']['imported']);
+        assertEqual(50, count($body['docs']));
+        assertTrue($body['import']['sources']['cuiscan.ro']['possibly_truncated']);
+        [$status, $body] = qsearchCall($base . '?q=software');
+        assertEqual(200, $status); assertEqual(0, $body['import']['imported']);
+        assertEqual(50, $body['import']['existing']);
     });
     test('storage failure reports completed imports and retry remains safe', function () use ($base, $reset) {
         $reset(); [$status, $body] = qsearchCall($base . '?q=partial');
         assertEqual(503, $status); assertEqual(1, $body['import']['imported']);
         [$status, $body] = qsearchCall($base . '?q=partial');
-        assertEqual(503, $status); assertEqual(0, $body['import']['imported']); assertEqual(1, $body['import']['existing']);
+        assertEqual(503, $status); assertEqual(0, $body['import']['imported']);
+        assertEqual(1, $body['import']['existing']);
     });
-    test('software response above documented limit imports all 50 and retries safely', function () use ($base, $reset) {
-        $reset(); [$status, $body] = qsearchCall($base . '?q=software&rows=10');
-        assertEqual(200, $status, json_encode($body));
-        assertEqual(50, $body['import']['received']); assertEqual(50, $body['import']['imported']);
-        assertEqual(50, $body['pagination']['total']); assertEqual(10, count($body['docs']));
-        assertTrue($body['import']['possibly_truncated']); assertTrue(isset($body['warnings']));
-        [$status, $body] = qsearchCall($base . '?q=software&page=2&rows=10');
-        assertEqual(200, $status); assertEqual(0, $body['import']['imported']);
-        assertEqual(50, $body['import']['existing']); assertEqual(10, count($body['docs']));
-    });
-    test('request log confirms real HTTP requests reached PHP CUIscan mock', function () use ($temp) {
-        $log = file_get_contents($temp . '/cuiscan-requests.ndjson');
-        assertTrue(str_contains($log, 'request')); assertTrue(str_contains($log, 'zira'));
+    test('request log confirms real HTTP requests reached both provider mocks', function () use ($temp) {
+        $log = file_get_contents($temp . '/provider-requests.ndjson');
+        assertTrue(str_contains($log, '"provider":"cuiscan"'));
+        assertTrue(str_contains($log, '"provider":"cuifirma"'));
     });
 } catch (Throwable $e) {
     test('local test infrastructure', function () use ($e) { throw $e; });

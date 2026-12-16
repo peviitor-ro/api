@@ -8,9 +8,12 @@ class SearchFailure extends \RuntimeException
 
 class HttpFailure extends \RuntimeException {}
 
-/** Bounded transport. Never follow redirects or send Solr credentials to CUIscan. */
+/** Bounded transport. Never follow redirects or send Solr credentials to external sources. */
 class JsonHttp
 {
+    /** Per-request ceiling. Two external providers run sequentially, so keep the total bounded. */
+    public const TIMEOUT = 5;
+
     public function request(string $method, string $url, ?array $body = null, string $user = '', string $pass = '', bool $expectList = false): array
     {
         $headers = ['Accept: application/json', 'Connection: close'];
@@ -19,12 +22,12 @@ class JsonHttp
         $context = stream_context_create(['http' => [
             'method' => $method, 'header' => implode("\r\n", $headers),
             'content' => $body === null ? '' : json_encode($body, JSON_THROW_ON_ERROR),
-            'timeout' => 8, 'ignore_errors' => true, 'follow_location' => 0,
+            'timeout' => self::TIMEOUT, 'ignore_errors' => true, 'follow_location' => 0,
         ]]);
         $started = microtime(true);
         $stream = @fopen($url, 'rb', false, $context);
         if ($stream === false) {
-            throw new HttpFailure('External connection failed', microtime(true) - $started >= 7.5 ? 504 : 502);
+            throw new HttpFailure('External connection failed', microtime(true) - $started >= self::TIMEOUT - 0.5 ? 504 : 502);
         }
         try {
             $data = @stream_get_contents($stream, 2097153);
@@ -47,6 +50,48 @@ class JsonHttp
         if (!is_array($json)) { throw new HttpFailure('External service returned an invalid response', 502); }
         return $json;
     }
+}
+
+/** Number of companies returned to the caller. Keeps a generic query from dumping the whole core. */
+const MAX_RESULTS = 200;
+
+/**
+ * Extract the CIF digits from a query. A CIF is kept exactly as written: any
+ * length is valid and leading zeros are significant, so nothing is padded,
+ * truncated or stripped. "RO" only marks a VAT payer, which does not matter
+ * here, so it is ignored rather than treated as part of the identifier.
+ */
+function cifDigits(string $value): ?string
+{
+    $value = preg_replace('/^RO\s*/i', '', trim($value));
+    $value = preg_replace('/\s+/', '', (string)$value);
+    if (!preg_match('/^\d+$/D', (string)$value)) { return null; }
+    return (string)$value;
+}
+
+function isCifQuery(string $query): bool
+{
+    return cifDigits($query) !== null;
+}
+
+/** Case- and diacritics-insensitive text used only to compare/filter local results. */
+function foldText(string $value): string
+{
+    $value = mb_strtolower($value, 'UTF-8');
+    return strtr($value, [
+        'ă' => 'a', 'â' => 'a', 'î' => 'i', 'ș' => 's', 'ş' => 's', 'ț' => 't', 'ţ' => 't',
+    ]);
+}
+
+/** Uppercase query variants that match how company names are stored in Solr. */
+function nameVariants(string $query): array
+{
+    $upper = mb_strtoupper(trim($query), 'UTF-8');
+    return array_values(array_unique([
+        $upper,
+        strtr($upper, ['Ș' => 'Ş', 'Ț' => 'Ţ']),
+        strtr($upper, ['Ă' => 'A', 'Â' => 'A', 'Î' => 'I', 'Ș' => 'S', 'Ş' => 'S', 'Ț' => 'T', 'Ţ' => 'T']),
+    ]));
 }
 
 function validateInput(array $params): array
@@ -94,6 +139,33 @@ function reserveCuiscanRequest(): void
     } finally { flock($fp, LOCK_UN); fclose($fp); }
 }
 
+/**
+ * Turn one provider row into a Solr document, or null when the row is invalid.
+ * Validation is strict: a malformed row fails the whole response before writes.
+ */
+function normalizeProviderCompany(array $row, string $nameField, string $cuiField): array
+{
+    $cui = $row[$cuiField] ?? null;
+    if (!(is_int($cui) || is_string($cui))) {
+        throw new SearchFailure('Provider returned invalid company data', 502);
+    }
+    if (!is_string($row[$nameField] ?? null) || trim($row[$nameField]) === '') {
+        throw new SearchFailure('Provider returned invalid company data', 502);
+    }
+    $id = cifDigits((string)$cui);
+    if ($id === null) { throw new SearchFailure('Provider returned an invalid CUI', 502); }
+    $location = [];
+    foreach (['locality', 'county'] as $field) {
+        if (isset($row[$field]) && !is_string($row[$field])) {
+            throw new SearchFailure('Provider returned invalid location data', 502);
+        }
+        if (trim($row[$field] ?? '') !== '') { $location[] = trim($row[$field]); }
+    }
+    $doc = ['id' => $id, 'company' => trim($row[$nameField])];
+    if ($location) { $doc['location'] = [implode(', ', array_unique($location))]; }
+    return $doc;
+}
+
 class CuiscanClient
 {
     private JsonHttp $http;
@@ -104,7 +176,7 @@ class CuiscanClient
         $this->url = $url;
     }
 
-    public function search(string $query): array
+    public function search(string $query, bool $isCif = false): array
     {
         reserveCuiscanRequest();
         try {
@@ -119,27 +191,77 @@ class CuiscanClient
         // The documentation says 30, but live searches can return 50 or more.
         // Validate the shape, not the documented count; the HTTP size bound still applies.
         if (!array_is_list($rows)) { throw new SearchFailure('CUIscan returned an unsupported search response', 502); }
+        $cif = $isCif ? cifDigits($query) : null;
+        $needle = $isCif ? '' : foldText($query);
         // Validate every company before the first database write.
         $companies = [];
         foreach ($rows as $row) {
-            if (!is_array($row) || !(is_int($row['cui'] ?? null) || is_string($row['cui'] ?? null)) ||
-                !is_string($row['name'] ?? null) || trim($row['name']) === '') {
-                throw new SearchFailure('CUIscan returned invalid company data', 502);
-            }
-            $id = ltrim(preg_replace('/^RO\s*/i', '', trim((string)$row['cui'])), '0');
-            if (!preg_match('/^\d{2,10}$/D', $id)) { throw new SearchFailure('CUIscan returned an invalid CUI', 502); }
-            $location = [];
-            foreach (['locality', 'county'] as $field) {
-                if (isset($row[$field]) && !is_string($row[$field])) { throw new SearchFailure('CUIscan returned invalid location data', 502); }
-                if (trim($row[$field] ?? '') !== '') { $location[] = trim($row[$field]); }
-            }
-            $doc = ['id' => $id, 'company' => trim($row['name'])];
-            if ($location) { $doc['location'] = [implode(', ', array_unique($location))]; }
-            // The provider also accepts CUI searches; this endpoint imports name matches only.
-            if (preg_match('/' . preg_quote($query, '/') . '/iu', $doc['company']) !== 1) { continue; }
-            $companies[$id] = $doc;
+            if (!is_array($row)) { throw new SearchFailure('CUIscan returned invalid company data', 502); }
+            $doc = normalizeProviderCompany($row, 'name', 'cui');
+            // The provider also accepts CUI searches; name searches must really contain the term.
+            if ($isCif) {
+                if ($cif === null || $doc['id'] !== $cif) { continue; }
+            } elseif (str_contains(foldText($doc['company']), $needle) === false) { continue; }
+            $companies[$doc['id']] = $doc;
         }
-        return ['companies' => array_values($companies), 'received' => count($rows), 'possibly_truncated' => count($rows) >= 30];
+        return [
+            'companies' => array_values($companies),
+            'stats' => [
+                'source' => 'cuiscan.ro',
+                'received' => count($rows),
+                'matched' => count($companies),
+                'possibly_truncated' => count($rows) >= 30,
+            ],
+        ];
+    }
+}
+
+class CuifirmaClient
+{
+    private JsonHttp $http;
+    private string $url;
+    public function __construct(JsonHttp $http, string $url = 'https://cuifirma.ro/api/search')
+    {
+        $this->http = $http;
+        $this->url = $url;
+    }
+
+    public function search(string $query, bool $isCif = false): array
+    {
+        try {
+            $payload = $this->http->request('GET', $this->url . '?' . http_build_query(
+                ['q' => $query], '', '&', PHP_QUERY_RFC3986
+            ));
+        } catch (HttpFailure $e) {
+            $status = $e->getCode() === 504 ? 504 : ($e->getCode() === 429 ? 503 : 502);
+            throw new SearchFailure($status === 503 ? 'cuifirma.ro rate limit reached; retry later' :
+                ($status === 504 ? 'cuifirma.ro request timed out' : 'cuifirma.ro search unavailable'), $status);
+        }
+        $rows = $payload['results'] ?? null;
+        if (!is_array($rows) || !array_is_list($rows)) {
+            throw new SearchFailure('cuifirma.ro returned an unsupported search response', 502);
+        }
+        $cif = $isCif ? cifDigits($query) : null;
+        $needle = $isCif ? '' : foldText($query);
+        $companies = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) { throw new SearchFailure('cuifirma.ro returned invalid company data', 502); }
+            $doc = normalizeProviderCompany($row, 'name', 'cui');
+            if ($isCif) {
+                if ($cif === null || $doc['id'] !== $cif) { continue; }
+            } elseif (str_contains(foldText($doc['company']), $needle) === false) { continue; }
+            $companies[$doc['id']] = $doc;
+        }
+        // The public endpoint returns at most 10 companies and documents no pagination.
+        return [
+            'companies' => array_values($companies),
+            'stats' => [
+                'source' => 'cuifirma.ro',
+                'received' => count($rows),
+                'matched' => count($companies),
+                'possibly_truncated' => count($rows) >= 10,
+            ],
+        ];
     }
 }
 
@@ -157,6 +279,10 @@ class CompanyRepository
     {
         return $this->http->request($method, $this->base . $path, $body, $this->user, $this->pass);
     }
+    /**
+     * Create a company only when the CUI is absent. Never updates an existing
+     * document, so provider data cannot overwrite curated Solr fields.
+     */
     public function createIfAbsent(array $company): bool
     {
         try {
@@ -173,22 +299,29 @@ class CompanyRepository
             throw new SearchFailure('Company storage unavailable; earlier imports may have succeeded', 503);
         }
     }
-    public function search(array $input): array
+
+    /** Real-time lookup by CUI; unaffected by case analysis or commits. */
+    public function findById(string $id): ?array
+    {
+        try { $result = $this->request('GET', '/get?wt=json&id=' . rawurlencode($id)); }
+        catch (HttpFailure $e) { throw new SearchFailure('Failed to retrieve the company from Solr', 503); }
+        if (!array_key_exists('doc', $result)) { throw new SearchFailure('Invalid company response from Solr', 503); }
+        if ($result['doc'] === null) { return null; }
+        if (!is_array($result['doc'])) { throw new SearchFailure('Invalid company response from Solr', 503); }
+        unset($result['doc']['_version_'], $result['doc']['_root_']);
+        return $result['doc'];
+    }
+
+    /** Return every Solr match for one already-normalized uppercase name query. */
+    public function searchByName(string $query, int $limit): array
     {
         // Literal substring: user Solr operators cannot become query syntax.
-        $literal = preg_replace('/([+\-&|!(){}\[\]^"~*?:\\\\\/\s])/', '\\\\$1', $input['q']);
-        $query = 'company:*' . $literal . '*';
-        if (preg_match('/\s/u', $input['q'])) {
-            // A wildcard term cannot span the tokens produced by text analysis.
-            // Complexphrase keeps terms adjacent and allows partial boundary words.
-            // Its quoted content is parsed twice, so escape each parser layer.
-            $inner = preg_replace('/([+\-&|!(){}\[\]^"~*?:\\\\\/])/', '\\\\$1', $input['q']);
-            $inner = preg_replace('/\b(AND|OR|NOT)\b/', '\\\\$1', $inner);
-            $outer = str_replace(['\\', '"'], ['\\\\', '\\"'], $inner);
-            $query = '{!complexphrase inOrder=true}company:"*' . $outer . '*"';
-        }
-        $params = ['q' => $query, 'wt' => 'json',
-            'start' => ($input['page'] - 1) * $input['rows'], 'rows' => $input['rows']];
+        // Spaces are escaped too, so "MARA LINES" matches the stored string field
+        // directly. The previous complexphrase parser returned no rows for names
+        // with spaces on the production core.
+        $literal = preg_replace('/([+\-&|!(){}\[\]^"~*?:\\\\\/\s])/', '\\\\$1', $query);
+        $solrQuery = 'company:*' . $literal . '*';
+        $params = ['q' => $solrQuery, 'wt' => 'json', 'start' => 0, 'rows' => $limit, 'omitHeader' => 'true'];
         try { $result = $this->request('GET', '/select?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986)); }
         catch (HttpFailure $e) { throw new SearchFailure('Failed to retrieve companies from Solr', 503); }
         if (!isset($result['response']['docs'], $result['response']['numFound']) ||
@@ -196,30 +329,142 @@ class CompanyRepository
             throw new SearchFailure('Invalid company search response from Solr', 503);
         }
         $docs = array_map(function ($doc) { unset($doc['_version_'], $doc['_root_']); return $doc; }, $result['response']['docs']);
-        $total = $result['response']['numFound'];
-        return ['pagination' => ['page' => $input['page'], 'rows' => $input['rows'], 'total' => $total,
-            'total_pages' => ceil($total / $input['rows'])], 'docs' => $docs];
+        return ['numFound' => $result['response']['numFound'], 'docs' => $docs];
     }
 }
 
-function searchAndImport(array $input, CuiscanClient $client, CompanyRepository $repository): array
+/** Sort exact matches first, then prefix matches, then the rest. */
+function sortByNameMatch(array $docs, string $query): array
 {
-    $source = $client->search($input['q']);
-    $import = ['source' => 'cuiscan.ro', 'received' => $source['received'], 'matched' => count($source['companies']),
-        // source_limit retains the provider's documented threshold for compatibility;
-        // it is not a cap enforced by this importer.
-        'imported' => 0, 'existing' => 0, 'source_limit' => 30, 'source_pagination_supported' => false,
-        'possibly_truncated' => $source['possibly_truncated']];
-    try {
-        foreach ($source['companies'] as $company) {
-            $key = $repository->createIfAbsent($company) ? 'imported' : 'existing';
-            $import[$key]++;
+    $needle = foldText($query);
+    usort($docs, function ($a, $b) use ($needle) {
+        $score = function ($doc) use ($needle) {
+            $name = foldText((string)($doc['company'] ?? ''));
+            if ($name === $needle) { return 0; }
+            if (str_starts_with($name, $needle)) { return 1; }
+            return 2;
+        };
+        return $score($a) <=> $score($b) ?: strcmp((string)($a['company'] ?? ''), (string)($b['company'] ?? ''));
+    });
+    return $docs;
+}
+
+function searchAndImport(array $input, CuiscanClient $cuiscan, CuifirmaClient $cuifirma, CompanyRepository $repository): array
+{
+    $query = $input['q'];
+    $cif = cifDigits($query);
+    $isCif = $cif !== null;
+    $warnings = [];
+
+    // 1. Solr first: whatever is already stored is the base result.
+    $solrDocs = [];
+    $solrTotal = 0;
+    if ($isCif) {
+        $doc = $repository->findById($cif);
+        if ($doc !== null) { $solrDocs[] = $doc; $solrTotal = 1; }
+    } else {
+        foreach (nameVariants($query) as $variant) {
+            $found = $repository->searchByName($variant, MAX_RESULTS + 1);
+            foreach ($found['docs'] as $doc) {
+                if (isset($doc['id'])) { $solrDocs[$doc['id']] = $doc; }
+            }
+            $solrTotal = max($solrTotal, $found['numFound']);
         }
-        $result = $repository->search($input);
-    } catch (SearchFailure $e) { $e->import = $import; throw $e; }
-    $result['import'] = $import;
-    if ($source['possibly_truncated']) {
-        $result['warnings'] = ['CUIscan returned at least its documented result limit and provides no documented pagination. All returned matches were processed, but more matches may exist.'];
+        $solrDocs = array_values($solrDocs);
     }
+
+    // 2. External sources: each failure is reported but does not discard Solr results.
+    $merged = [];
+    foreach ($solrDocs as $doc) { $merged[$doc['id']] = $doc; }
+    $sourceStats = [];
+    $sourceCompanies = [];
+    // Query a CIF as the bare normalized number: providers accept it and it keeps
+    // "RO 41522265" equivalent to "41522265" for both of them.
+    $providerQuery = $isCif ? $cif : $query;
+    foreach (['cuiscan.ro' => $cuiscan, 'cuifirma.ro' => $cuifirma] as $sourceName => $client) {
+        try {
+            $source = $client->search($providerQuery, $isCif);
+            $stats = $source['stats'];
+            foreach ($source['companies'] as $company) {
+                if (!isset($sourceCompanies[$company['id']])) {
+                    $sourceCompanies[$company['id']] = ['doc' => $company, 'origin' => $sourceName];
+                }
+            }
+            $stats['imported'] = 0;
+            $stats['existing'] = 0;
+            $sourceStats[$sourceName] = $stats;
+            if ($stats['possibly_truncated']) {
+                $warnings[] = $sourceName . ' returned at least its documented result limit; more matches may exist.';
+            }
+        } catch (SearchFailure $e) {
+            $sourceStats[$sourceName] = [
+                'source' => $sourceName, 'received' => 0, 'matched' => 0,
+                'imported' => 0, 'existing' => 0, 'status' => 'error', 'error' => $e->getMessage(),
+            ];
+            $warnings[] = $sourceName . ' unavailable: ' . $e->getMessage();
+        }
+    }
+
+    // 3. Import every source match that is not in Solr yet.
+    // createIfAbsent() is deliberately create-only: an existing Solr document is
+    // never updated. A provider that reports an older name, a different status or
+    // no website must not erase data already curated in Solr (website, status,
+    // brand, scraper, etc.). The stored document always wins for existing CUIs.
+    $imported = 0;
+    $existing = 0;
+    try {
+        foreach ($sourceCompanies as $id => $entry) {
+            $created = $repository->createIfAbsent($entry['doc']);
+            $key = $created ? 'imported' : 'existing';
+            $sourceStats[$entry['origin']][$key]++;
+            $created ? $imported++ : $existing++;
+            if (!isset($merged[$id])) {
+                // A concurrent create means the stored document is authoritative.
+                $stored = $created ? null : $repository->findById($id);
+                $merged[$id] = $stored ?? $entry['doc'];
+            }
+        }
+    } catch (SearchFailure $e) {
+        $e->import = [
+            'received' => array_sum(array_column($sourceStats, 'received')),
+            'matched' => count($sourceCompanies),
+            'imported' => $imported,
+            'existing' => $existing,
+            'sources' => $sourceStats,
+        ];
+        throw $e;
+    }
+
+    // 4. Return everything we matched: Solr hits first, then source-only hits.
+    if ($isCif) {
+        $docs = isset($merged[$cif]) ? [$merged[$cif]] : [];
+    } else {
+        $docs = sortByNameMatch(array_values($merged), $query);
+        if (count($docs) > MAX_RESULTS) {
+            $docs = array_slice($docs, 0, MAX_RESULTS);
+            $warnings[] = 'Results were limited to ' . MAX_RESULTS . ' companies; refine the query for a shorter list.';
+        }
+        if ($solrTotal > MAX_RESULTS) {
+            $warnings[] = 'Solr reports more matches than the ' . MAX_RESULTS . ' returned.';
+        }
+    }
+
+    $total = count($docs);
+    $result = [
+        'pagination' => [
+            'page' => 1, 'rows' => $total, 'total' => $total,
+            'total_pages' => $total > 0 ? 1 : 0,
+        ],
+        'docs' => $docs,
+        'query' => ['q' => $query, 'type' => $isCif ? 'cif' : 'name', 'cif' => $isCif ? $cif : null],
+        'import' => [
+            'received' => array_sum(array_column($sourceStats, 'received')),
+            'matched' => count($sourceCompanies),
+            'imported' => $imported,
+            'existing' => $existing,
+            'sources' => $sourceStats,
+        ],
+    ];
+    if ($warnings) { $result['warnings'] = array_values(array_unique($warnings)); }
     return $result;
 }

@@ -7,8 +7,8 @@ $query = $_GET['q'] ?? '';
 $log = getenv('QSEARCH_MOCK_LOG');
 if ($log) {
     file_put_contents($log, json_encode([
-        'event' => 'request', 'method' => $_SERVER['REQUEST_METHOD'],
-        'path' => $path, 'q' => $query,
+        'event' => 'request', 'provider' => 'cuiscan',
+        'method' => $_SERVER['REQUEST_METHOD'], 'path' => $path, 'q' => $query,
     ]) . PHP_EOL, FILE_APPEND | LOCK_EX);
 }
 if ($_SERVER['REQUEST_METHOD'] !== 'GET' || $path !== '/api.php' || ($_GET['action'] ?? '') !== 'search') {
@@ -51,6 +51,14 @@ switch ($query) {
     case 'pepper events':
         $rows = [$row(88300001, 'SALT & PEPPER EVENTS SRL')];
         break;
+    case 'mara lines':
+    case 'MARA LINES':
+        // The provider also accepts CUI searches; this is the source-name match only.
+        $rows = [];
+        break;
+    case '41522265':
+        $rows = [$row(41522265, 'MARA LINES TRANSPORT S.R.L.')];
+        break;
     case 'limit':
         $rows = array_map(fn($i) => $row(88100000 + $i, 'LIMIT TEST ' . $i), range(0, 29));
         break;
@@ -66,5 +74,10 @@ switch ($query) {
         break;
     default:
         $rows = [$row(88000001), $row('RO88000001'), $row(88000002)];
+        // Simulate a provider with a stale/inactive view of a company that is
+        // already curated in Solr. The stored Solr document must not be altered.
+        $rows[2]['name'] = 'ZIRA OUTDATED PROVIDER NAME';
+        $rows[2]['stare'] = 'inactiv';
+        $rows[2]['activa'] = false;
 }
 echo json_encode($rows);
