@@ -2,6 +2,8 @@
 header("Access-Control-Allow-Origin: *");
 header("Access-Control-Allow-Methods: GET");
 header('Content-Type: application/json; charset=utf-8');
+ini_set('display_errors', '0');
+error_reporting(E_ALL);
 
 if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
     http_response_code(405); // Method Not Allowed
@@ -54,7 +56,7 @@ $SOLR_SERVER = trim(getenv('SOLR_SERVER') ?: '');
 $PROTOCOL = trim(getenv('PROTOCOL') ?: '');
 $SOLR_USER = trim(getenv('SOLR_USER') ?: '');
 $SOLR_PASS = trim(getenv('SOLR_PASS') ?: '');
-$back = trim(getenv('BACK_SERVER') ?: ($_SERVER['BACK_SERVER'] ?? null));
+$back = trim((string)(getenv('BACK_SERVER') ?: ($_SERVER['BACK_SERVER'] ?? '')));
 
 // Debugging: Check if the server is set
 if (!$SOLR_SERVER) {
