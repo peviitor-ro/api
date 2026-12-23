@@ -23,11 +23,10 @@ try {
     $repository = new \Peviitor\CompanySearch\CompanyRepository(
         $http, "$protocol://$server/solr/company", getenv('SOLR_USER') ?: '', getenv('SOLR_PASS') ?: ''
     );
-    $client = new \Peviitor\CompanySearch\CuiscanClient($http, getenv('CUISCAN_API_URL') ?: 'https://cuiscan.ro/api.php');
-    echo json_encode(\Peviitor\CompanySearch\searchAndImport($input, $client, $repository), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    echo json_encode(\Peviitor\CompanySearch\searchCompanies($input, $repository), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
 } catch (\Peviitor\CompanySearch\SearchFailure $e) {
     http_response_code($e->getCode());
-    echo json_encode(['error' => $e->getMessage(), 'import' => $e->import]);
+    echo json_encode(['error' => $e->getMessage()]);
 } catch (Throwable $e) {
     error_log('Company qsearch failed: ' . $e->getMessage());
     http_response_code(500);
