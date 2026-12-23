@@ -130,6 +130,19 @@ if (str_contains($uri, '/update')) {
 
 // Company core brand lookup
 if (str_contains($uri, '/company/select')) {
+    if (preg_match('/^id:(\d+)$/', $q, $m)) {
+        echo json_encode([
+            'response' => [
+                'numFound' => 1,
+                'docs' => [[
+                    'id' => $m[1],
+                    'cui' => $m[1],
+                    'denumire' => 'TEST COMPANY SRL',
+                ]]
+            ]
+        ]);
+        return true;
+    }
     if (str_contains($q, 'ORANGE')) {
         echo json_encode([
             'response' => [
